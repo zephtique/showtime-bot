@@ -1,36 +1,40 @@
 #!/usr/bin/env python3
 """
-Star Cineplex showtime watcher -> Telegram.
+Star Cineplex showtime watcher -> Telegram, with chat commands.
 
-Opens https://starcineplex.com/showtimes in a headless browser, clicks each
-date tab (Sun 20, Mon 21, ...), and checks whether your movie(s) actually have
-showtimes on that date. Messages you the moment a NEW date opens up.
+Checks https://starcineplex.com/showtimes, clicks each date tab, and messages
+you when a NEW date opens for a movie you're watching.
 
-Usage:
-  python bot.py            # run forever (local PC / server)
-  python bot.py --once     # single check (GitHub Actions / cron)
-  python bot.py --debug    # show what the scraper sees, no Telegram
-  python bot.py --test     # send a Telegram test message
+Telegram commands (send them to your bot):
+  /status              what it's watching, last check, open dates
+  /check [movie]       force a check now and report the open dates
+  /pause  /resume      stop / restart alerts
+  /watch Dune          add a movie (partial titles work)
+  /unwatch Dune        remove a movie
+  /branch Finlay Square   watch one branch   (/branch all = every branch)
+  /help                list commands
 
-Settings (environment variables):
-  TELEGRAM_TOKEN, TELEGRAM_CHAT_ID   required for alerts
-  MOVIES   comma-separated titles to watch   (default: "Avengers: Doomsday")
-           leave empty ("") to alert on ANY new date with any showtimes
-  BRANCH   only watch one branch, e.g. "Bali Arcade"  (default: all branches)
-  POLL_SECONDS  loop interval when running forever (default 120)
+Run:
+  python bot.py            loop forever (local PC / server)
+  python bot.py --once     one run (GitHub Actions / cron)
+  python bot.py --debug    show what the scraper sees, no Telegram
+  python bot.py --test     send a Telegram test message
+
+Env vars: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID (required);
+          MOVIES, BRANCH = starting defaults (after that, use the commands);
+          POLL_SECONDS (loop mode), STATE_FILE.
 """
 import os, re, sys, json, time, random, datetime as dt
 from pathlib import Path
 import requests
-from playwright.sync_api import sync_playwright
 
 URL = "https://starcineplex.com/showtimes"
-MOVIES = [m.strip() for m in os.environ.get("MOVIES", "Avengers: Doomsday").split(",") if m.strip()]
-BRANCH = os.environ.get("BRANCH", "").strip()
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+TELEGRAM_CHAT_ID = str(os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "120"))
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state.json"))
+DEFAULT_MOVIES = [m.strip() for m in os.environ.get("MOVIES", "Avengers: Doomsday").split(",") if m.strip()]
+DEFAULT_BRANCH = os.environ.get("BRANCH", "").strip()
 
 MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
 MNUM = {m: i + 1 for i, m in enumerate(MONTHS.split("|"))}
@@ -50,6 +54,11 @@ TAB_JS = r"""
 """
 
 
+class BranchNotFound(Exception):
+    pass
+
+
+# ----------------------------- scraping -----------------------------
 def tab_to_iso(label, today):
     m = RE_D_M.search(label)
     if not m:
@@ -72,8 +81,9 @@ def click_tab(page, label):
     return False
 
 
-def scrape(debug=False):
-    """Return {iso_date: released_bool} for every date tab on the page."""
+def scrape(movies, branch, debug=False):
+    """Return {iso_date: set(movies that have showtimes that day)}."""
+    from playwright.sync_api import sync_playwright
     today = dt.date.today()
     result = {}
     with sync_playwright() as p:
@@ -88,27 +98,31 @@ def scrape(debug=False):
         page.wait_for_timeout(2500)
 
         # Branch filter
-        try:
-            if BRANCH:
-                page.get_by_text(BRANCH, exact=False).first.click(timeout=3000)
-            else:
+        if branch:
+            try:
+                page.get_by_text(branch, exact=False).first.click(timeout=4000)
+            except Exception:
+                browser.close()
+                raise BranchNotFound(branch)
+        else:
+            try:
                 page.get_by_text("All branches", exact=True).first.click(timeout=3000)
-            page.wait_for_timeout(800)
-        except Exception as e:
-            if debug:
-                print("branch click skipped:", e)
+            except Exception as e:
+                if debug:
+                    print("'All branches' click skipped:", e)
+        page.wait_for_timeout(800)
 
         labels = page.evaluate(TAB_JS)
         if debug:
             print("Date tabs found:", labels)
 
         if not labels:
-            # Fallback: no tabs recognised -> treat any date text on page as released
+            # Fallback: tabs not recognised -> any date text counts for every movie
             text = page.inner_text("body")
             for d, mon in RE_D_M.findall(text):
                 iso = tab_to_iso(f"{d} {mon}", today)
                 if iso:
-                    result[iso] = True
+                    result[iso] = set(movies)
             if debug:
                 print("No tabs recognised; fallback dates:", sorted(result))
                 print(text[:2500])
@@ -127,38 +141,57 @@ def scrape(debug=False):
                     print(f"could not click {label}: {e}")
                 continue
             text = page.inner_text("body")
+            low = text.lower()
             has_times = bool(RE_TIME.search(text))
-            if MOVIES:
-                has_movie = any(m.lower() in text.lower() for m in MOVIES)
-                released = has_movie and has_times
-            else:
-                released = has_times
-            result[iso] = released
+            result[iso] = {m for m in movies if has_times and m.lower() in low}
             if debug:
-                print(f"  {label:<14} -> {'RELEASED' if released else 'nothing'} "
+                print(f"  {label:<14} -> {sorted(result[iso]) or 'nothing'} "
                       f"(times on page: {len(RE_TIME.findall(text))})")
         browser.close()
     return result
 
 
+# ----------------------------- telegram -----------------------------
 def telegram(msg):
     if not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
         print("[no telegram config]", msg)
         return
-    r = requests.post(
-        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-        json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "disable_web_page_preview": True},
-        timeout=20,
-    )
-    if not r.ok:
-        print("Telegram error:", r.text)
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "disable_web_page_preview": True},
+            timeout=20,
+        )
+        if not r.ok:
+            print("Telegram error:", r.status_code, r.text)
+    except requests.RequestException as e:
+        print("Telegram send failed:", type(e).__name__)
 
 
+def get_updates(offset=None):
+    params = {"timeout": 0, "allowed_updates": json.dumps(["message"])}
+    if offset is not None:
+        params["offset"] = offset
+    try:
+        r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates",
+                         params=params, timeout=20)
+        return r.json().get("result", []) if r.ok else []
+    except requests.RequestException as e:
+        print("getUpdates failed:", type(e).__name__)
+        return []
+
+
+# ----------------------------- state -----------------------------
 def load_state():
     try:
-        return json.loads(STATE_FILE.read_text())
+        state = json.loads(STATE_FILE.read_text())
     except Exception:
-        return {}
+        state = {}
+    if not isinstance(state.get("released"), dict):  # old format -> re-baseline
+        state["released"] = {}
+    state.setdefault("settings", {"movies": list(DEFAULT_MOVIES),
+                                  "branch": DEFAULT_BRANCH, "paused": False})
+    return state
 
 
 def save_state(s):
@@ -169,36 +202,167 @@ def pretty(iso):
     return dt.date.fromisoformat(iso).strftime("%a %d %b")
 
 
+def rkey(movie, branch):
+    return f"{movie.lower()}@{(branch or 'all').lower()}"
+
+
+# ----------------------------- commands -----------------------------
+HELP = ("Commands:\n"
+        "/status – what I'm watching and last check\n"
+        "/check [movie] – force a check now (e.g. /check Dune)\n"
+        "/pause, /resume – stop / restart alerts\n"
+        "/watch <movie> – add a movie (e.g. /watch Dune)\n"
+        "/unwatch <movie> – remove a movie\n"
+        "/branch <name> – watch one branch (e.g. /branch Finlay Square)\n"
+        "/branch all – watch every branch\n"
+        "Replies can take a few minutes if I run on a schedule.")
+
+
+def status_text(state):
+    s = state["settings"]
+    lc = state.get("last_check")
+    if lc:
+        mins = int((dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(lc)).total_seconds() // 60)
+        last = f"{mins} min ago" if mins >= 1 else "just now"
+    else:
+        last = "never"
+    lines = ["⏸️ Paused" if s["paused"] else "✅ Running",
+             f"Last check: {last}",
+             f"Movies: {', '.join(s['movies']) or 'none (use /watch)'}",
+             f"Branch: {s['branch'] or 'all branches'}"]
+    for m in s["movies"]:
+        dates = state["released"].get(rkey(m, s["branch"]))
+        if dates is not None:
+            lines.append(f"{m}: {', '.join(pretty(d) for d in dates) or 'no dates open yet'}")
+    if state.get("fails"):
+        lines.append(f"⚠️ Failed checks in a row: {state['fails']}")
+    return "\n".join(lines)
+
+
+def handle_command(text, state):
+    s = state["settings"]
+    parts = text.strip().split(None, 1)
+    cmd = parts[0].split("@")[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd in ("/start", "/help"):
+        return HELP
+    if cmd == "/status":
+        return status_text(state)
+    if cmd == "/check":
+        if not arg and not s["movies"]:
+            return "Nothing to check yet. Use /check <movie> or /watch <movie>."
+        wanted = [arg] if arg else list(s["movies"])
+        prior = (state.get("force") or {}).get("movies", [])
+        merged = prior + [m for m in wanted if m.lower() not in [x.lower() for x in prior]]
+        state["force"] = {"movies": merged}
+        return f"🔎 Checking {', '.join(merged)} now. Results follow after the next check."
+    if cmd == "/pause":
+        s["paused"] = True
+        return "⏸️ Paused. Anything that opens meanwhile will be reported after /resume."
+    if cmd == "/resume":
+        s["paused"] = False
+        return "▶️ Resumed. Checking on the next run."
+    if cmd == "/watch":
+        if not arg:
+            return "Usage: /watch <movie>, e.g. /watch Dune"
+        if arg.lower() in [m.lower() for m in s["movies"]]:
+            return f"Already watching {arg}."
+        s["movies"].append(arg)
+        return f"👀 Now watching: {', '.join(s['movies'])}\nI'll send the currently open dates on the next check."
+    if cmd == "/unwatch":
+        if not arg:
+            return "Usage: /unwatch <movie>"
+        keep = [m for m in s["movies"] if m.lower() != arg.lower()]
+        if len(keep) == len(s["movies"]):
+            return f"I wasn't watching '{arg}'. Now watching: {', '.join(s['movies']) or 'nothing'}"
+        s["movies"] = keep
+        return f"Removed {arg}. Now watching: {', '.join(keep) or 'nothing (use /watch)'}"
+    if cmd == "/branch":
+        if not arg:
+            return f"Current branch: {s['branch'] or 'all branches'}\nUsage: /branch <name> or /branch all"
+        s["branch"] = "" if arg.lower() in ("all", "any", "all branches") else arg
+        return f"📍 Branch set to: {s['branch'] or 'all branches'}\nI'll send the currently open dates on the next check."
+    return "Unknown command. Send /help for the list."
+
+
+def process_commands(state):
+    if not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    if "tg_offset" not in state:  # first run: skip any old backlog
+        ups = get_updates()
+        state["tg_offset"] = (max(u["update_id"] for u in ups) + 1) if ups else 0
+        return
+    for u in get_updates(state["tg_offset"] or None):
+        state["tg_offset"] = u["update_id"] + 1
+        msg = u.get("message") or {}
+        text = (msg.get("text") or "").strip()
+        if str((msg.get("chat") or {}).get("id")) != TELEGRAM_CHAT_ID:
+            continue  # ignore anyone who isn't you
+        if text.startswith("/"):
+            telegram(handle_command(text, state))
+
+
+# ----------------------------- main check -----------------------------
 def check(state):
-    what = ", ".join(MOVIES) or "any movie"
-    where = BRANCH or "all branches"
+    s = state["settings"]
+    force = state.pop("force", None)           # set by /check
+    active = (not s["paused"]) and bool(s["movies"])
+    if not active and force is None:
+        return
+    movies, branch = list(s["movies"]), s["branch"]
+    where = branch or "all branches"
+
+    report = []                                 # movies to report on, even if nothing is new
+    if force is not None:
+        report = force["movies"]
+    lowered = [m.lower() for m in movies]
+    extra = [m for m in report if m.lower() not in lowered]   # one-off movie, not added to the watchlist
+    to_scrape = movies + extra
+
     try:
-        found = scrape()
+        found = scrape(to_scrape, branch)
+    except BranchNotFound:
+        s["branch"] = ""
+        telegram(f"❓ Couldn't find a branch matching '{branch}' on the page. "
+                 "Switched back to all branches. Try /branch with part of the name, e.g. /branch Bali.")
+        return
     except Exception as e:
-        fails = state.get("fails", 0) + 1
-        state["fails"] = fails
-        print(f"scrape failed ({fails}): {e}")
-        if fails == 5:
-            telegram(f"⚠️ Watcher has failed 5 times in a row.\n{e}")
+        if active:
+            state["fails"] = state.get("fails", 0) + 1
+        print(f"scrape failed: {type(e).__name__}: {e}")
+        if force is not None:
+            telegram(f"⚠️ Couldn't check right now ({type(e).__name__}). The site may be blocking the bot.")
+        elif state.get("fails") == 5:
+            telegram(f"⚠️ Watcher has failed 5 checks in a row ({type(e).__name__}). "
+                     "The site may be blocking it.")
         return
 
     state["fails"] = 0
-    released = sorted(d for d, ok in found.items() if ok)
-    prev = state.get("released")
-    # remember everything ever seen as released, so a date never alerts twice
-    seen = sorted(set(prev or []) | set(released))
-    state["released"] = seen
+    state["last_check"] = dt.datetime.now(dt.timezone.utc).isoformat()
 
-    if prev is None:
-        telegram(f"✅ Watching {what} ({where}).\nCurrently open: "
-                 f"{', '.join(pretty(d) for d in released) or 'nothing yet'}\n{URL}")
-        return
+    if active:
+        for movie in movies:
+            key = rkey(movie, branch)
+            dates = sorted(d for d, ms in found.items() if movie in ms)
+            prev = state["released"].get(key)
+            state["released"][key] = sorted(set(prev or []) | set(dates))
+            if prev is None:
+                telegram(f"✅ Watching {movie} ({where}).\nCurrently open: "
+                         f"{', '.join(pretty(d) for d in dates) or 'nothing yet'}\n{URL}")
+                continue
+            new = sorted(set(dates) - set(prev))
+            if new:
+                telegram(f"🎟️ New showtimes for {movie} ({where})!\n"
+                         + "\n".join(f"• {pretty(d)}" for d in new) + f"\n\n{URL}")
+            print(f"{dt.datetime.now():%H:%M:%S} {movie}: open={dates} new={new}")
 
-    new = sorted(set(released) - set(prev))
-    if new:
-        telegram(f"🎟️ New showtimes for {what}!\n"
-                 + "\n".join(f"• {pretty(d)}" for d in new) + f"\n\n{URL}")
-    print(f"{dt.datetime.now():%H:%M:%S} released={released} new={new}")
+    for movie in report:                        # answer to /check
+        dates = sorted(d for d, ms in found.items() if movie in ms)
+        note = " (alerts are paused)" if s["paused"] else ""
+        telegram(f"🔎 {movie} ({where}) right now{note}:\n"
+                 + (", ".join(pretty(d) for d in dates) if dates else "no showtimes found")
+                 + f"\n\n{URL}")
 
 
 def main():
@@ -206,12 +370,13 @@ def main():
         telegram("✅ Test message: your showtime bot can reach you.")
         return
     if "--debug" in sys.argv:
-        print("Watching:", MOVIES or "any movie", "| branch:", BRANCH or "all")
-        res = scrape(debug=True)
-        print("Result:", {pretty(k): v for k, v in sorted(res.items())})
+        print("Watching:", DEFAULT_MOVIES, "| branch:", DEFAULT_BRANCH or "all")
+        res = scrape(DEFAULT_MOVIES, DEFAULT_BRANCH, debug=True)
+        print("Result:", {pretty(k): sorted(v) for k, v in sorted(res.items())})
         return
     state = load_state()
     while True:
+        process_commands(state)
         check(state)
         save_state(state)
         if "--once" in sys.argv:
