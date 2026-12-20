@@ -1,5 +1,7 @@
 {
-  "released": {},
+  "released": {
+    "avengers: doomsday@all": []
+  },
   "settings": {
     "movies": [
       "Avengers: Doomsday"
@@ -7,5 +9,7 @@
     "branch": "",
     "paused": false
   },
-  "tg_offset": 0
+  "tg_offset": 168690293,
+  "fails": 0,
+  "last_check": "2026-12-20T06:55:20.849596+00:00"
 }
